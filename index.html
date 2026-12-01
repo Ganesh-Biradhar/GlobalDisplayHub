@@ -14,8 +14,14 @@
     DATA SOURCE:
       Firebase Realtime Database
 
-    DEVICE PATH:
+    ESP32 SENSOR PATH:
       devices/rfc-environment-001/latest
+
+    ANDROID SUSTAINABILITY PATH:
+      devices/rfc-environment-001/sustainability
+
+    The two paths are subscribed independently. Android-managed values
+    never overwrite the ESP32 latest snapshot.
 
     ESP32:
       Publishes a validated dashboard snapshot approximately once per minute.
@@ -569,6 +575,32 @@
       border-radius:50%;
       background:#8c9b94;
       box-shadow:0 0 0 3px rgba(255,255,255,.08);
+    }
+
+    /*
+      Separate status for Android-managed sustainability metrics.
+      The main top-right status remains dedicated to ESP32 sensor data.
+    */
+    .sustainability-meta{
+      display:flex;
+      flex-wrap:wrap;
+      align-items:center;
+      justify-content:center;
+      gap:5px 14px;
+      max-width:1200px;
+      margin:0 auto clamp(8px,1vh,14px);
+      color:var(--muted);
+      text-align:center;
+      font-size:clamp(11px,.82vw,15px);
+      line-height:1.3;
+    }
+    .sustainability-meta .source-state{
+      color:var(--green-dark);
+      font-weight:850;
+      letter-spacing:.035em;
+    }
+    .sustainability-meta .source-time{
+      font-variant-numeric:tabular-nums;
     }
 
     .data-status.live .dot{background:#59e38a}
@@ -1315,6 +1347,10 @@
       <section class="slide" data-slide="5" aria-label="Clean Energy at Ramoji Film City">
         <h1 class="title">Clean Energy at Ramoji Film City</h1>
         <p class="subtitle">Rooftop Solar Power Generation</p>
+        <p class="sustainability-meta" aria-live="polite">
+          <span class="source-state" id="sustainabilityStatusSolar">ANDROID METRICS • CONNECTING</span>
+          <span class="source-time" id="sustainabilityUpdatedSolar">Last saved: not available</span>
+        </p>
         <div class="rule" aria-hidden="true"></div>
 
         <div class="solar-grid">
@@ -1357,6 +1393,10 @@
       <section class="slide" data-slide="6" aria-label="Green Landscapes at Ramoji Film City">
         <h1 class="title">Green Landscapes at Ramoji Film City</h1>
         <p class="subtitle">Nurturing Nature Across RFC</p>
+        <p class="sustainability-meta" aria-live="polite">
+          <span class="source-state" id="sustainabilityStatusGreen">ANDROID METRICS • CONNECTING</span>
+          <span class="source-time" id="sustainabilityUpdatedGreen">Last saved: not available</span>
+        </p>
         <div class="rule" aria-hidden="true"></div>
 
         <div class="green-grid">
@@ -1526,7 +1566,7 @@
   (() => {
     "use strict";
 
-    const APP_VERSION = "7.1.0-FIREBASE-SCHEMA-ALIGNED";
+    const APP_VERSION = "7.2.0-ANDROID-SUSTAINABILITY-SYNC";
 
     /*
       Firebase Web configuration from the supplied project.
@@ -1545,6 +1585,7 @@
 
     const CONFIG = Object.freeze({
       firebaseDevicePath: "devices/rfc-environment-001/latest",
+      sustainabilityPath: "devices/rfc-environment-001/sustainability",
 
       /* ESP32 publishes approximately every 60 seconds. */
       staleAfterMs: 5 * 60 * 1000,
@@ -1554,6 +1595,7 @@
 
       /* Browser cache for the last valid snapshot. */
       cacheKey: "rfc_environment_last_valid_snapshot_v2",
+      sustainabilityCacheKey: "rfc_sustainability_last_valid_values_v1",
 
       /* Maximum accepted Firebase payload size. */
       expectedSlides: 4,
@@ -1595,6 +1637,11 @@
       dataStatus: document.getElementById("dataStatus"),
       dataStatusText: document.getElementById("dataStatusText"),
 
+      sustainabilityStatusSolar: document.getElementById("sustainabilityStatusSolar"),
+      sustainabilityUpdatedSolar: document.getElementById("sustainabilityUpdatedSolar"),
+      sustainabilityStatusGreen: document.getElementById("sustainabilityStatusGreen"),
+      sustainabilityUpdatedGreen: document.getElementById("sustainabilityUpdatedGreen"),
+
       diagnostics: document.getElementById("diagnostics")
     };
 
@@ -1606,20 +1653,28 @@
       firebaseApp: null,
       firebaseDatabase: null,
       firebaseUnsubscribe: null,
+      sustainabilityUnsubscribe: null,
       staleTimer: null,
 
       firebaseConnected: false,
+      sustainabilityConnected: false,
 
       connectionState: "connecting",
       dataState: "none",
+      sustainabilityState: "connecting",
 
       lastPayload: null,
+      lastSustainabilityPayload: null,
+      lastSustainabilityUpdate: null,
+      lastSustainabilityEventAt: null,
+      sustainabilityError: null,
       lastDataUpdate: null,
       lastFirebaseEventAt: null,
 
       lastError: null,
       lastSnapshotInfo: null,
       cachedAt: null,
+      sustainabilityCachedAt: null,
 
       bannerTimer: null
     };
@@ -2096,6 +2151,319 @@
       };
     }
 
+    /*
+      Android Realtime Database contract:
+        /devices/rfc-environment-001/sustainability
+      Numeric fields are written by SustainabilityRepository:
+        - four decimal metrics as Double
+        - two count metrics as Long
+        - updatedAt as ServerValue.TIMESTAMP (epoch milliseconds)
+
+      Validate independently from the ESP32 /latest schema. A problem in one
+      node must not prevent the other data source from updating the display.
+    */
+    function validateSustainabilityPayload(raw) {
+      const data = requireObject(raw, "sustainability");
+
+      const decimalFields = [
+        "solarOutputKW",
+        "energyTodayKWh",
+        "co2AvoidedTonnes",
+        "greenAreaAcres"
+      ];
+
+      const countFields = [
+        "treesAndPalms",
+        "newPlantationThisYear"
+      ];
+
+      const result = {};
+
+      for (const field of decimalFields) {
+        const value = requireNumber(data[field], `sustainability.${field}`);
+        if (value < 0) {
+          schemaError(`sustainability.${field} cannot be negative.`);
+        }
+        result[field] = value;
+      }
+
+      for (const field of countFields) {
+        const value = requireNumber(data[field], `sustainability.${field}`);
+        if (!Number.isSafeInteger(value) || value < 0) {
+          schemaError(
+            `sustainability.${field} must be a non-negative safe integer.`
+          );
+        }
+        result[field] = value;
+      }
+
+      if (!Object.prototype.hasOwnProperty.call(data, "updatedAt")) {
+        schemaError("sustainability.updatedAt is missing.");
+      }
+
+      const updatedAt = parseTimestamp(data.updatedAt);
+      if (!updatedAt) {
+        schemaError(
+          "sustainability.updatedAt is invalid. Expected a Firebase server timestamp."
+        );
+      }
+
+      const timestampAge = ageMs(updatedAt);
+      if (timestampAge < -CONFIG.futureToleranceMs) {
+        schemaError(
+          "sustainability.updatedAt is too far in the future. Check the device/server clock."
+        );
+      }
+
+      result.updatedAt = updatedAt;
+      return result;
+    }
+
+    function formatSustainabilityNumber(value, integer = false) {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return "—";
+      }
+
+      return new Intl.NumberFormat("en-IN", {
+        useGrouping: true,
+        maximumFractionDigits: integer ? 0 : 20
+      }).format(value);
+    }
+
+    function bindSustainability(payload) {
+      setBind("solarToday", formatSustainabilityNumber(payload.solarOutputKW));
+      setBind("solarMonth", formatSustainabilityNumber(payload.energyTodayKWh));
+      setBind("co2", formatSustainabilityNumber(payload.co2AvoidedTonnes));
+      setBind("trees", formatSustainabilityNumber(payload.treesAndPalms, true));
+      setBind("greenArea", formatSustainabilityNumber(payload.greenAreaAcres));
+      setBind(
+        "newTrees",
+        formatSustainabilityNumber(payload.newPlantationThisYear, true)
+      );
+    }
+
+    function setSustainabilityPlaceholders() {
+      for (const name of [
+        "solarToday",
+        "solarMonth",
+        "co2",
+        "trees",
+        "greenArea",
+        "newTrees"
+      ]) {
+        setBind(name, "—");
+      }
+    }
+
+    function updateSustainabilityStatus() {
+      let statusText = "ANDROID METRICS • CONNECTING";
+      let timeText = "Last saved: not available";
+
+      if (state.sustainabilityState === "synced") {
+        statusText = "ANDROID METRICS • SYNCED";
+        timeText = state.lastSustainabilityUpdate
+          ? `Last saved: ${formatDateTime(state.lastSustainabilityUpdate)}`
+          : "Last saved: not available";
+      } else if (state.sustainabilityState === "cached") {
+        statusText = "ANDROID METRICS • CACHED";
+        timeText = state.lastSustainabilityUpdate
+          ? `Last saved: ${formatDateTime(state.lastSustainabilityUpdate)} (offline copy)`
+          : "Offline copy";
+      } else if (state.sustainabilityState === "missing") {
+        statusText = "ANDROID METRICS • NO SAVED RECORD";
+        timeText = "Save the six metrics from the Android application";
+      } else if (state.sustainabilityState === "error") {
+        statusText = "ANDROID METRICS • READ ERROR";
+        timeText = state.sustainabilityError
+          ? sanitize(state.sustainabilityError.message, "Firebase read failed")
+          : "Check Firebase Realtime Database read rules";
+      } else if (state.sustainabilityState === "disconnected") {
+        statusText = "ANDROID METRICS • OFFLINE";
+        timeText = "Waiting for Firebase connection";
+      }
+
+      for (const element of [
+        els.sustainabilityStatusSolar,
+        els.sustainabilityStatusGreen
+      ]) {
+        if (element) element.textContent = statusText;
+      }
+
+      for (const element of [
+        els.sustainabilityUpdatedSolar,
+        els.sustainabilityUpdatedGreen
+      ]) {
+        if (element) element.textContent = timeText;
+      }
+    }
+
+    function serializeSustainabilityPayload(payload) {
+      return {
+        solarOutputKW: payload.solarOutputKW,
+        energyTodayKWh: payload.energyTodayKWh,
+        co2AvoidedTonnes: payload.co2AvoidedTonnes,
+        treesAndPalms: payload.treesAndPalms,
+        greenAreaAcres: payload.greenAreaAcres,
+        newPlantationThisYear: payload.newPlantationThisYear,
+        updatedAt: payload.updatedAt.toISOString()
+      };
+    }
+
+    function saveSustainabilityCache(payload) {
+      try {
+        localStorage.setItem(
+          CONFIG.sustainabilityCacheKey,
+          JSON.stringify(serializeSustainabilityPayload(payload))
+        );
+        state.sustainabilityCachedAt = new Date();
+      } catch (error) {
+        // Browser storage failure must not interrupt Firebase rendering.
+        state.sustainabilityError = error;
+        console.warn("[RFC Dashboard] Could not cache sustainability values:", error);
+      }
+    }
+
+    function loadSustainabilityCache() {
+      try {
+        const raw = localStorage.getItem(CONFIG.sustainabilityCacheKey);
+        if (!raw) return null;
+        return validateSustainabilityPayload(JSON.parse(raw));
+      } catch (error) {
+        console.warn("[RFC Dashboard] Ignoring invalid sustainability cache:", error);
+        return null;
+      }
+    }
+
+    function clearSustainabilityCache() {
+      try {
+        localStorage.removeItem(CONFIG.sustainabilityCacheKey);
+      } catch (error) {
+        console.warn("[RFC Dashboard] Could not clear sustainability cache:", error);
+      }
+    }
+
+    function restoreCachedSustainability() {
+      const cached = loadSustainabilityCache();
+      if (!cached) return false;
+
+      state.lastSustainabilityPayload = cached;
+      state.lastSustainabilityUpdate = cached.updatedAt;
+      state.sustainabilityCachedAt = new Date();
+      state.sustainabilityState = "cached";
+
+      bindSustainability(cached);
+      updateSustainabilityStatus();
+      updateDiagnostics();
+      return true;
+    }
+
+    function handleSustainabilitySnapshot(snapshot) {
+      state.sustainabilityConnected = true;
+      state.lastSustainabilityEventAt = new Date();
+      state.sustainabilityError = null;
+
+      const raw = snapshot.val();
+
+      if (raw === null) {
+        // No saved Android record exists yet. Do not show sample/fallback values.
+        state.lastSustainabilityPayload = null;
+        state.lastSustainabilityUpdate = null;
+        state.sustainabilityState = "missing";
+        setSustainabilityPlaceholders();
+        clearSustainabilityCache();
+        updateSustainabilityStatus();
+        updateDiagnostics();
+        return;
+      }
+
+      let payload;
+      try {
+        payload = validateSustainabilityPayload(raw);
+      } catch (error) {
+        state.sustainabilityError = error instanceof Error
+          ? error
+          : new Error(String(error));
+        state.sustainabilityState = state.lastSustainabilityPayload
+          ? "cached"
+          : "error";
+
+        updateSustainabilityStatus();
+        console.error(
+          "[RFC Dashboard] Invalid Android sustainability snapshot:",
+          state.sustainabilityError,
+          raw
+        );
+        updateDiagnostics();
+        return;
+      }
+
+      const currentTimestamp = state.lastSustainabilityUpdate?.getTime() ?? -1;
+      const incomingTimestamp = payload.updatedAt.getTime();
+
+      if (incomingTimestamp < currentTimestamp) {
+        // A local cache can be newer than the first server event after startup.
+        // Keep the newer local values and do not claim they were just synchronized.
+        state.sustainabilityState = "cached";
+        updateSustainabilityStatus();
+        updateDiagnostics();
+        return;
+      }
+
+      const changed =
+        JSON.stringify(serializeSustainabilityPayload(payload)) !==
+        JSON.stringify(
+          state.lastSustainabilityPayload
+            ? serializeSustainabilityPayload(state.lastSustainabilityPayload)
+            : null
+        );
+
+      state.lastSustainabilityPayload = payload;
+      state.lastSustainabilityUpdate = payload.updatedAt;
+      state.sustainabilityState = "synced";
+      state.sustainabilityError = null;
+
+      bindSustainability(payload);
+      saveSustainabilityCache(payload);
+      updateSustainabilityStatus();
+
+      if (changed) {
+        banner(
+          `Android sustainability values synchronized • ${formatDateTime(payload.updatedAt)}`
+        );
+      }
+
+      updateDiagnostics();
+    }
+
+    function handleSustainabilityError(error) {
+      state.sustainabilityConnected = false;
+      state.sustainabilityError = error instanceof Error
+        ? error
+        : new Error(String(error));
+
+      state.sustainabilityState = state.lastSustainabilityPayload
+        ? "cached"
+        : "error";
+
+      updateSustainabilityStatus();
+
+      const code = error?.code || "";
+      if (code.includes("permission-denied")) {
+        console.error(
+          "[RFC Dashboard] Read permission denied at",
+          CONFIG.sustainabilityPath,
+          error
+        );
+      } else {
+        console.error(
+          "[RFC Dashboard] Sustainability listener error:",
+          error
+        );
+      }
+
+      updateDiagnostics();
+    }
+
     function flattenMetrics(payload) {
       const map = new Map();
 
@@ -2234,14 +2602,11 @@
       const ph = pick(["pH Level", "PH Level", "pH"]);
       const hardness = pick(["Estimated Hardness", "Total Hardness", "Water Hardness"]);
 
-      // Existing organizational KPIs remain as fallbacks. Firebase values
-      // override them whenever matching labels are present in the payload.
-      const solarToday = pick(["Solar Today", "Current Solar Output", "Solar Output"], "3,420");
-      const solarEnergy = pick(["Energy Generated Today", "Solar Energy Today", "This Month"], "86,400");
-      const co2 = pick(["CO₂ Saved", "CO2 Saved", "CO2 Emissions Avoided Today"], "2.8");
-      const trees = pick(["Trees", "Trees and Palms", "Tree Count"], "45,280");
-      const greenArea = pick(["Green Area", "Landscaped Green Area"], "320");
-      const newTrees = pick(["New Trees", "New Plantation This Year", "Plantation This Year"], "1,250");
+      /*
+        Sustainability measurements are NOT read from the ESP32 latest node.
+        They are bound only by bindSustainability() from the Android-owned
+        /sustainability node. No hard-coded sample/fallback numbers are used.
+      */
 
       setBind("aqi", numeric(airQuality));
       setBind("aqiTable", numeric(airQuality));
@@ -2253,12 +2618,7 @@
       setBind("tds", numeric(tds));
       setBind("ph", numeric(ph));
       setBind("hardness", numeric(hardness));
-      setBind("solarToday", numeric(solarToday));
-      setBind("solarMonth", numeric(solarEnergy));
-      setBind("co2", numeric(co2));
-      setBind("trees", numeric(trees));
-      setBind("greenArea", numeric(greenArea));
-      setBind("newTrees", numeric(newTrees));
+      // Android sustainability metrics are updated by the independent listener.
       setBind("temperatureStatus", deriveTemperatureStatus(temperature));
       setBind("humidityStatus", deriveHumidityStatus(humidity));
     }
@@ -2804,6 +3164,27 @@
         );
 
       /*
+        Android-managed manual sustainability metrics are stored separately.
+        This listener never writes to or changes the ESP32 /latest node.
+      */
+      const sustainabilityReference = ref(
+        state.firebaseDatabase,
+        CONFIG.sustainabilityPath
+      );
+
+      state.sustainabilityConnected = false;
+      if (!state.lastSustainabilityPayload) {
+        state.sustainabilityState = "connecting";
+      }
+      updateSustainabilityStatus();
+
+      state.sustainabilityUnsubscribe = onValue(
+        sustainabilityReference,
+        handleSustainabilitySnapshot,
+        handleSustainabilityError
+      );
+
+      /*
         Firebase does not emit an event simply because the timestamp
         becomes old. This timer handles that case.
       */
@@ -2821,6 +3202,14 @@
         } catch {}
 
         state.firebaseUnsubscribe = null;
+      }
+
+      if (state.sustainabilityUnsubscribe) {
+        try {
+          state.sustainabilityUnsubscribe();
+        } catch {}
+
+        state.sustainabilityUnsubscribe = null;
       }
 
       if (state.staleTimer) {
@@ -2920,6 +3309,30 @@
             version: APP_VERSION,
             firebasePath:
               CONFIG.firebaseDevicePath,
+
+            sustainabilityPath:
+              CONFIG.sustainabilityPath,
+
+            sustainabilityConnected:
+              state.sustainabilityConnected,
+
+            sustainabilityState:
+              state.sustainabilityState,
+
+            sustainabilityUpdatedAt:
+              state.lastSustainabilityUpdate
+                ? state.lastSustainabilityUpdate.toISOString()
+                : null,
+
+            sustainabilityLastEventAt:
+              state.lastSustainabilityEventAt
+                ? state.lastSustainabilityEventAt.toISOString()
+                : null,
+
+            sustainabilityError:
+              state.sustainabilityError
+                ? String(state.sustainabilityError.message || state.sustainabilityError)
+                : null,
 
             slide:
               state.currentSlide + 1,
@@ -3186,6 +3599,13 @@
 
         updateLiveStatus();
 
+        if (state.lastSustainabilityPayload) {
+          state.sustainabilityState = "cached";
+        } else {
+          state.sustainabilityState = "connecting";
+        }
+        updateSustainabilityStatus();
+
         banner(
           "Network restored • Firebase reconnecting."
         );
@@ -3214,6 +3634,12 @@
           updateLiveStatus();
         }
 
+        state.sustainabilityConnected = false;
+        state.sustainabilityState = state.lastSustainabilityPayload
+          ? "cached"
+          : "disconnected";
+        updateSustainabilityStatus();
+
         updateDiagnostics();
       }
     );
@@ -3238,6 +3664,8 @@
         Raspberry Pi restart while Firebase is reconnecting.
       */
       restoreCachedData();
+      setSustainabilityPlaceholders();
+      restoreCachedSustainability();
 
       try {
         validateFirebaseConfiguration();
