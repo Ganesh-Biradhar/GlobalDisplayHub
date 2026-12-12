@@ -2029,6 +2029,18 @@
       }
     }
 
+    /* ================================================================
+       COVER -> AIR QUALITY TRANSITION ONLY (VISUAL SLIDES 1 -> 2)
+       Keep the outgoing cover/Air Quality slide above the incoming one
+       while it fades away. Slides 3–9 retain their existing transition.
+       ================================================================ */
+    .slide.leaving {
+      z-index: 3;
+      opacity: 0;
+      transform: translate3d(-2%, 0, 0) scale(.995);
+      pointer-events: none;
+    }
+
   </style>
 </head>
 
@@ -3520,9 +3532,18 @@
         "aria-busy",
         String(isLoading)
       );
+
+      /* Do not advance slides underneath a full-screen loading overlay. */
+      if (isLoading) {
+        stopTimer();
+      } else if (els.fatalOverlay.hidden && !state.paused) {
+        startTimer();
+      }
     }
 
     function showFatal(message) {
+      stopTimer();
+
       els.fatalMessage.textContent =
         sanitize(
           message,
@@ -3533,7 +3554,17 @@
     }
 
     function hideFatal() {
+      const wasVisible = !els.fatalOverlay.hidden;
       els.fatalOverlay.hidden = true;
+
+      /* Resume only after both blocking overlays have been removed. */
+      if (
+        wasVisible &&
+        els.loadingOverlay.hidden &&
+        !state.paused
+      ) {
+        startTimer();
+      }
     }
 
     /* ------------------------------------------------------------------ */
@@ -3586,7 +3617,8 @@
     }
 
     function renderSlide(index) {
-      const total = slides().length;
+      const allSlides = slides();
+      const total = allSlides.length;
 
       if (!total) {
         return;
@@ -3594,14 +3626,25 @@
 
       const next =
         ((index % total) + total) % total;
+      const previous = state.currentSlide;
+      const isChangingSlide = previous !== next;
+      const useFirstPairTransition =
+        isChangingSlide &&
+        ((previous === 0 && next === 1) ||
+         (previous === 1 && next === 0));
 
-      slides().forEach((slide, i) => {
+      allSlides.forEach((slide, i) => {
+        /* Clear the special first-pair transition before any new change. */
+        slide.classList.remove("leaving");
+
         const active = i === next;
+        const leaving = useFirstPairTransition && i === previous;
 
-        slide.classList.toggle(
-          "active",
-          active
-        );
+        slide.classList.toggle("active", active);
+
+        if (leaving) {
+          slide.classList.add("leaving");
+        }
 
         slide.inert = !active;
         slide.setAttribute(
@@ -3632,11 +3675,16 @@
     }
 
     function startTimer() {
-      stopTimer();
+      /* Idempotent: repeated Firebase status updates must not reset timing. */
+      if (state.slideTimer !== null) {
+        return;
+      }
 
       if (
         state.paused ||
-        slides().length < 2
+        slides().length < 2 ||
+        !els.loadingOverlay.hidden ||
+        !els.fatalOverlay.hidden
       ) {
         return;
       }
@@ -3650,6 +3698,7 @@
 
     function restartTimer() {
       if (!state.paused) {
+        stopTimer();
         startTimer();
       }
     }
@@ -4476,7 +4525,11 @@
     function startup() {
       buildDots();
       renderSlide(0);
-      startTimer();
+
+      /*
+        Start the slideshow only after cached/live data removes the loading
+        overlay. setLoading(false) / hideFatal() resumes the timer safely.
+      */
 
       /*
         Restore previous valid data FIRST.
